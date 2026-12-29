@@ -63,6 +63,7 @@ jobs:
           "$UPSTREAM_DIR/packaging/ci/provision-compiler-memory.sh"
 
       - name: Pinned Blood toolchain
+        working-directory: ${{ github.workspace }}/upstream
         run: |
           version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' "$UPSTREAM_DIR/workspace.blood")
           echo "pinned Blood $version"
