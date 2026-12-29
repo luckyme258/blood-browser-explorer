@@ -32,8 +32,10 @@ jobs:
       UPSTREAM_DIR: ${{ github.workspace }}/upstream
       # Ask the toolchain for a baseline ISA; the manifest rewrite below is the hard guarantee.
       BLOOD_CPU: x86-64
-      BLOOD_JOBS: '4'
-      BLOOD_THREADS: '2'
+      # Serial on purpose: a run with JOBS=4 died in the emit stage after 52 minutes when the
+      # 4 vCPU / 16 GB runner lost its heartbeat (memory pressure). One unit at a time lowers the peak.
+      BLOOD_JOBS: '1'
+      BLOOD_THREADS: '1'
     steps:
       - name: Headroom on disk
         run: |
@@ -82,7 +84,18 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           mkdir -p "$RUNNER_TEMP/win-ir"
           export BLOOD_QUERY_V2_COLD=1
+          # Watch what the compiler actually does to memory, so a lost-heartbeat failure has numbers.
+          mem="$RUNNER_TEMP/mem.log"
+          ( while true; do
+              echo "$(date -u +%H:%M:%S) $(awk '/^(MemAvailable|SwapFree):/ {printf "%s=%dMB ", $1, $2/1024}' /proc/meminfo) top: $(ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<4 {printf "%s(%dMB) ", $2, $1/1024}')"
+              sleep 5
+            done ) >"$mem" 2>&1 &
+          sampler=$!
           time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          kill $sampler 2>/dev/null || true
+          echo "--- memory: lowest MemAvailable"
+          sort -t= -k2 -n "$mem" | head -3 || true
+          tail -5 "$mem" || true
           echo "--- manifest head"
           head -20 "$RUNNER_TEMP/win-ir/MANIFEST.txt"
 
@@ -135,8 +148,12 @@ jobs:
           cat BUILD-INFO.txt
 
       - name: Upload the executable
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: blood-browser-windows-x64-baseline
-          path: ${{ runner.temp }}/out/
+          path: |
+            ${{ runner.temp }}/out/
+            ${{ runner.temp }}/mem.log
           retention-days: 90
+          if-no-files-found: warn
