@@ -1,0 +1,19 @@
+# 构建产物与中间目录
+out/
+*.exe
+*.o
+*.obj
+*.res
+*.pdb
+.blood-link-*/
+.blood-stage-*/
+.zig-cache/
+zig-out/
+
+# 本地日志（含绝对路径，不入库）
+*.log
+*.err
+*.out
+
+# 上游源码副本只用于本地只读参考，不入库
+src/
