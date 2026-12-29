@@ -1,0 +1,141 @@
+name: Baseline Windows build
+
+# Build a pre-AVX2 ("x86-64 baseline") Windows x64 executable of Blood Browser from
+# upstream source, mirroring upstream's own cross-link route (packaging/windows/build-x64.sh)
+# and then rewriting the compiler flags in the emitted IR manifest so LLVM targets plain
+# x86-64 instead of x86-64-v3 (AVX2).
+#
+# Not a fork. Upstream is cloned at a pinned tag at build time; nothing from it is committed here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream tag to build
+        type: string
+        default: v0.1.12
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-baseline.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  win-x64-baseline:
+    # Public repository: standard runner is 4 vCPU / 16 GB, free and unmetered.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      UPSTREAM_TAG: ${{ inputs.upstream_tag || 'v0.1.12' }}
+      UPSTREAM_DIR: ${{ github.workspace }}/upstream
+      # Ask the toolchain for a baseline ISA; the manifest rewrite below is the hard guarantee.
+      BLOOD_CPU: x86-64
+      BLOOD_JOBS: '4'
+      BLOOD_THREADS: '2'
+    steps:
+      - name: Headroom on disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft /opt/google /usr/lib/jvm \
+            /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null || true
+          df -h /
+
+      - name: Compiler and cross tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld gcc-mingw-w64-x86-64 binutils
+          clang --version | head -1
+          x86_64-w64-mingw32-gcc --version | head -1
+
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_TAG" \
+            "https://github.com/context-dot-dev/blood-browser.git" "$UPSTREAM_DIR"
+          git -C "$UPSTREAM_DIR" log -1 --format='%H %s'
+
+      - name: Memory for the compiler (memory + swap must reach 20 GiB)
+        run: |
+          free -h
+          "$UPSTREAM_DIR/packaging/ci/provision-compiler-memory.sh"
+
+      - name: Pinned Blood toolchain
+        run: |
+          version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' "$UPSTREAM_DIR/workspace.blood")
+          echo "pinned Blood $version"
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 -o "$installer" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$installer" --version "$version"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+
+      - name: Emit MSVC-targeted IR
+        working-directory: ${{ github.workspace }}/upstream
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p "$RUNNER_TEMP/win-ir"
+          export BLOOD_QUERY_V2_COLD=1
+          time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          echo "--- manifest head"
+          head -20 "$RUNNER_TEMP/win-ir/MANIFEST.txt"
+
+      - name: Rewrite compiler flags to a baseline ISA
+        run: |
+          manifest="$RUNNER_TEMP/win-ir/MANIFEST.txt"
+          # Anything the toolchain already emitted as a vector ISA is stripped, then x86-64 (SSE2) is forced.
+          DROP='-mavx512f|-mavx512[a-z]+|-mavx2|-mavx|-mbmi2|-mbmi|-mfma|-mf16c|-mpopcnt|-mlzcnt|-mabm|-madx|-mclflushopt|-mclwb|-mfsgsbase|-mmovbe|-mmovdiri|-mmovdir64b|-mprfchw|-mrdpid|-msha|-mvaes|-mvpclmulqdq|-mwaitpkg|-mprefetchwt1|-mrtm|-mhle'
+          ADD='-march=x86-64 -mno-avx -mno-avx2 -mno-avx512f -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-popcnt -mno-lzcnt'
+          python3 - "$manifest" "$DROP" "$ADD" <<'PY'
+          import re, sys
+          path, drop, add = sys.argv[1], re.compile(sys.argv[2]), sys.argv[3]
+          kept, changed = [], 0
+          for line in open(path, encoding='utf-8'):
+              raw = line.rstrip('\n')
+              if raw.startswith('cflags: ') or raw.startswith('native-cflags: '):
+                  key, _, value = raw.partition(': ')
+                  cleaned = ' '.join(t for t in value.split() if not drop.fullmatch(t))
+                  raw = f'{key}: {cleaned} {add}'
+                  changed += 1
+              kept.append(raw)
+          open(path, 'w', encoding='utf-8').write('\n'.join(kept) + '\n')
+          print(f'rewrote {changed} flag lines')
+          PY
+          echo "--- rewritten cflags"
+          grep -E '^(cflags|native-cflags): ' "$manifest" || true
+
+      - name: Cross-link the Windows executable
+        working-directory: ${{ github.workspace }}/upstream
+        run: |
+          JOBS=4 packaging/windows/build-x64.sh "$RUNNER_TEMP/win-ir" \
+            "$RUNNER_TEMP/blood-browser-windows-x64-baseline.exe"
+          file "$RUNNER_TEMP/blood-browser-windows-x64-baseline.exe"
+          ls -l "$RUNNER_TEMP/blood-browser-windows-x64-baseline.exe"
+
+      - name: Checksum and package
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/blood-browser-windows-x64-baseline.exe" "$RUNNER_TEMP/out/"
+          cd "$RUNNER_TEMP/out"
+          sha256sum blood-browser-windows-x64-baseline.exe | tee SHA256SUMS-windows-x64-baseline
+          {
+            echo "upstream_tag: $UPSTREAM_TAG"
+            echo "upstream_commit: $(git -C "$UPSTREAM_DIR" rev-parse HEAD)"
+            echo "blood_pin: $(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' "$UPSTREAM_DIR/workspace.blood")"
+            echo "clang: $(clang --version | head -1)"
+            echo "built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "isa: x86-64 baseline (no AVX/AVX2/BMI2/FMA)"
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-browser-windows-x64-baseline
+          path: ${{ runner.temp }}/out/
+          retention-days: 90
